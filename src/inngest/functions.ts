@@ -1,25 +1,37 @@
 import { z } from "zod";
 import Sandbox from "@e2b/code-interpreter";
-import {
-  createAgent,
-  createNetwork,
-  createState,
-  createTool,
-  Message,
-  openai,
-} from "@inngest/agent-kit";
-
+import OpenAI from "openai";
+import { zodResponsesFunction } from "openai/helpers/zod";
+import type { ResponseInput } from "openai/resources/responses/responses";
 import { PROMPT, RESPONSE_PROMPT } from "./prompt";
 import { inngest } from "./client";
-import { getSandbox, lastAssistantTextMessageContent } from "./utils";
+import { getSandbox } from "./utils";
 import prisma from "@/lib/prisma";
-import { parseAgentOutput } from "@/lib/utils";
 import { SANDBOX_TIMEOUT } from "./types";
 
-interface AgentState {
-  summary: string;
-  files: { [path: string]: string };
-}
+const terminal = z.object({ command: z.string() });
+const writeFiles = z.object({
+  files: z.array(z.object({ path: z.string(), content: z.string() })),
+});
+const readFiles = z.object({ files: z.array(z.string()) });
+
+const tools = [
+  zodResponsesFunction({
+    name: "terminal",
+    description: "Run a command in the terminal",
+    parameters: terminal,
+  }),
+  zodResponsesFunction({
+    name: "createOrUpdateFiles",
+    description: "Create or update files in the sandbox",
+    parameters: writeFiles,
+  }),
+  zodResponsesFunction({
+    name: "readFiles",
+    description: "Read files from the sandbox",
+    parameters: readFiles,
+  }),
+];
 
 export const codeAgentFunction = inngest.createFunction(
   { id: "code-agent" },
@@ -34,7 +46,7 @@ export const codeAgentFunction = inngest.createFunction(
     const previousMessages = await step.run(
       "get-previous-messages",
       async () => {
-        const formattedMessages: Message[] = [];
+        const formattedMessages: ResponseInput = [];
 
         const messages = await prisma.message.findMany({
           where: {
@@ -48,7 +60,6 @@ export const codeAgentFunction = inngest.createFunction(
 
         for (const message of messages) {
           formattedMessages.push({
-            type: "text",
             role: message.role === "ASSISTANT" ? "assistant" : "user",
             content: message.content,
           });
@@ -58,170 +69,107 @@ export const codeAgentFunction = inngest.createFunction(
       }
     );
 
-    const state = createState<AgentState>(
-      {
-        summary: "",
-        files: {},
-      },
-      {
-        messages: previousMessages,
+    const client = new OpenAI();
+    const input: ResponseInput = [
+      ...previousMessages,
+      { role: "user", content: event.data.value },
+    ];
+    const files: Record<string, string> = {};
+    let summary = "";
+
+    // Terra requires Responses for tools. Replay encrypted reasoning with
+    // the tool calls so each step can resume without server-side storage.
+    for (let iteration = 0; iteration < 15 && !summary; iteration++) {
+      const response = await step.run("coding-agent", async () => {
+        const result = await client.responses.create({
+          model: "gpt-6.1-terra",
+          instructions: PROMPT,
+          input,
+          tools,
+          store: false,
+          include: ["reasoning.encrypted_content"],
+        });
+        const output = result.output.filter(
+          (item) =>
+            item.type === "message" ||
+            item.type === "reasoning" ||
+            item.type === "function_call"
+        );
+        return { output, text: result.output_text };
+      });
+
+      input.push(...response.output);
+      const calls = response.output.filter(
+        (item) => item.type === "function_call"
+      );
+      if (!calls.length && response.text.includes("<task_summary>")) {
+        summary = response.text;
+        break;
       }
-    );
 
-    const codeAgent = createAgent<AgentState>({
-      name: "Coding Agent",
-      description:
-        "An expert coding agent working in a sandboxed Next.js environment",
-      system: PROMPT,
-      model: openai({
-        model: "gpt-4o",
-        defaultParameters: {
-          temperature: 0.1,
-        },
-      }),
-      tools: [
-        createTool({
-          name: "terminal",
-          description: "Run a command in the terminal",
-          parameters: z.object({ command: z.string() }),
-          handler: async ({ command }, { step }) => {
-            return await step?.run("terminal", async () => {
-              const buffers = { stdout: "", stderr: "" };
-
-              try {
-                const sandbox = await getSandbox(sandboxId);
-                const result = await sandbox.commands.run(command, {
-                  onStderr: (data: string) => {
-                    buffers.stderr += data;
-                  },
-                  onStdout: (data: string) => {
-                    buffers.stdout += data;
-                  },
-                });
-                return result.stdout;
-              } catch (error) {
-                const errorMessage = `Command failed: ${error} \nstdout ${buffers.stdout} \nstderr ${buffers.stderr}`;
-                console.error(errorMessage);
-                return errorMessage;
+      for (const call of calls) {
+        const result = await step.run(call.name, async () => {
+          try {
+            const args = JSON.parse(call.arguments);
+            const sandbox = await getSandbox(sandboxId);
+            switch (call.name) {
+              case "terminal": {
+                const { command } = terminal.parse(args);
+                const { stdout, stderr } = await sandbox.commands.run(command);
+                return { output: stdout + stderr };
               }
-            });
-          },
-        }),
-        createTool({
-          name: "createOrUpdateFiles",
-          description: "Create or update files in the sandbox",
-          parameters: z.object({
-            files: z.array(
-              z.object({
-                path: z.string(),
-                content: z.string(),
-              })
-            ),
-          }),
-          //todo: find a solution for asserting the type
-          // handler: async ({ files }, { step, network } : Tool.Options<AgentState> ) => {
-          handler: async ({ files }, { step, network }) => {
-            const newFiles = await step?.run(
-              "createOrUpdateFiles",
-              async () => {
-                console.log(
-                  "createOrUpdateFiles <",
-                  files.map((f: { path: string }) => f.path)
-                );
-                try {
-                  const updatedFiles = network.state.data.files || {};
-                  const sandbox = await getSandbox(sandboxId);
-                  for (const file of files) {
-                    await sandbox.files.write(file.path, file.content);
-                    updatedFiles[file.path] = file.content;
-                  }
-                  return updatedFiles;
-                } catch (error) {
-                  return "Error updating files: " + error;
+              case "createOrUpdateFiles": {
+                const updates = writeFiles.parse(args).files;
+                for (const file of updates) {
+                  await sandbox.files.write(file.path, file.content);
                 }
+                return { output: "Files updated", updates };
               }
-            );
-
-            if (typeof newFiles === "object") {
-              // Todo: Fix this type error later on
-              network.state.data.files = newFiles;
-            }
-          },
-        }),
-        createTool({
-          name: "readFiles",
-          description: "Read files from the sandbox",
-          parameters: z.object({
-            files: z.array(z.string()),
-          }),
-          handler: async ({ files }, { step }) => {
-            console.log("readFiles <", files);
-            return await step?.run("readFiles", async () => {
-              try {
-                const sandbox = await getSandbox(sandboxId);
+              case "readFiles": {
                 const contents = [];
-                for (const file of files) {
-                  const content = await sandbox.files.read(file);
-                  contents.push({ path: file, content });
+                for (const path of readFiles.parse(args).files) {
+                  contents.push({
+                    path,
+                    content: await sandbox.files.read(path),
+                  });
                 }
-                return JSON.stringify(contents);
-              } catch (error) {
-                return "Error reading files: " + error;
+                return { output: JSON.stringify(contents) };
               }
-            });
-          },
-        }),
-      ],
-      lifecycle: {
-        onResponse: async ({ result, network }) => {
-          const lastAssistantMessageText =
-            lastAssistantTextMessageContent(result);
-
-          if (lastAssistantMessageText && network) {
-            if (lastAssistantMessageText.includes("<task_summary>")) {
-              network.state.data.summary = lastAssistantMessageText;
+              default:
+                return { output: "Unknown tool" };
             }
+          } catch (error) {
+            return { output: String(error) };
           }
+        });
 
-          return result;
-        },
-      },
-    });
-
-    const network = createNetwork<AgentState>({
-      name: "coding-agent-network",
-      agents: [codeAgent],
-      maxIter: 15,
-      defaultState: state,
-      router: async ({ network }) => {
-        const summary = network.state.data.summary;
-
-        if (summary) {
-          return;
+        // Rebuild the fragment on every Inngest replay, including cached steps.
+        if ("updates" in result) {
+          for (const file of result.updates) {
+            files[file.path] = file.content;
+          }
         }
+        input.push({
+          type: "function_call_output",
+          call_id: call.call_id,
+          output: result.output,
+        });
+      }
+    }
 
-        return codeAgent;
-      },
-    });
-
-    const result = await network.run(event.data.value, { state });
-
-    const responseGenerator = createAgent({
-      name: "response-generator",
-      description: "A response Generator",
-      system: RESPONSE_PROMPT,
-      model: openai({
-        model: "gpt-4o-mini",
-      }),
-    });
-
-    const { output: responseOutput } = await responseGenerator.run(
-      result.state.data.summary
-    );
-
-    const isError =
-      !result.state.data.summary ||
-      Object.keys(result.state.data.files || {}).length === 0;
+    const isError = !summary || Object.keys(files).length === 0;
+    const responseOutput = isError
+      ? ""
+      : await step.run("response-generator", async () => {
+          const response = await client.responses.create({
+            model: "gpt-6-luna",
+            instructions: RESPONSE_PROMPT,
+            input: summary,
+            reasoning: { effort: "none" },
+            store: false,
+          });
+          return response.output_text || summary;
+        });
 
     const sandboxUrl = await step.run("get-sandbox-url", async () => {
       const sandbox = await getSandbox(sandboxId);
@@ -245,14 +193,14 @@ export const codeAgentFunction = inngest.createFunction(
       return await prisma.message.create({
         data: {
           projectId: event.data.projectId,
-          content: parseAgentOutput(responseOutput),
+          content: responseOutput,
           role: "ASSISTANT",
           type: "RESULT",
           fragment: {
             create: {
               sandboxUrl: sandboxUrl,
-              title: 'Fragment',
-              files: result.state.data.files,
+              title: "Fragment",
+              files,
             },
           },
         },
@@ -262,8 +210,8 @@ export const codeAgentFunction = inngest.createFunction(
     return {
       url: sandboxUrl,
       title: "Fragment",
-      files: result.state.data.files,
-      summary: result.state.data.summary,
+      files,
+      summary,
     };
   }
 );
